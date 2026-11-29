@@ -1,0 +1,7 @@
+{
+  "name": "zeeks-relay",
+  "version": "1.0.0",
+  "main": "zeeks_relay.js",
+  "scripts": { "start": "node zeeks_relay.js" },
+  "engines": { "node": ">=18" }
+}
