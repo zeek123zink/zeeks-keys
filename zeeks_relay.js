@@ -24,7 +24,7 @@ const FILE = "zeeks_keys.json";
 const REDIS_KEY = "zeeks_keys";
 const DAY = 86400000;
 
-let db = { version: 2, keys: {}, bans: {}, settings: { killed: false, minBuild: 0, message: "" }, stats: { runs: 0, users: {}, days: {} } };
+let db = { version: 2, keys: {}, bans: {}, settings: { killed: false, minBuild: 0, message: "", discord: "https://discord.gg/4UJ8SCk9kh" }, stats: { runs: 0, users: {}, days: {} } };
 
 function normalize(raw) {
   // accepts the old format (just a map of keys) and the new one
@@ -33,7 +33,7 @@ function normalize(raw) {
   else out = { version: 2, keys: raw && typeof raw === "object" ? raw : {}, bans: {}, settings: {} };
   out.keys = out.keys || {};
   out.bans = out.bans || {};
-  out.settings = Object.assign({ killed: false, minBuild: 0, message: "" }, out.settings || {});
+  out.settings = Object.assign({ killed: false, minBuild: 0, message: "", discord: "https://discord.gg/4UJ8SCk9kh" }, out.settings || {});
   out.stats = Object.assign({ runs: 0, users: {}, days: {} }, out.stats || {});
   for (const rec of Object.values(out.keys)) {
     if (!Array.isArray(rec.accounts)) {
@@ -144,6 +144,9 @@ const server = http.createServer((req, res) => {
     const now = Date.now();
 
     try {
+      // ---------------------------------------------------------------- public: link shown on the key popup
+      if (req.url === "/info") return send(200, { discord: db.settings.discord || "" });
+
       // ---------------------------------------------------------------- script users
       if (req.url === "/verify") {
         const key = typeof m.key === "string" ? m.key.trim().toUpperCase() : "";
@@ -259,6 +262,13 @@ const server = http.createServer((req, res) => {
             if (!db.bans[uid]) return send(400, { error: "that account is not banned" });
             delete db.bans[uid];
             return commit({ ok: true });
+          }
+
+          case "setdiscord": {
+            const link = String(m.discord === undefined ? "" : m.discord).trim();
+            if (link !== "" && !/^https:\/\/\S{4,190}$/.test(link)) return send(400, { error: "the link must start with https://" });
+            db.settings.discord = link;   // empty = hide it on the popup
+            return commit({ ok: true, discord: link });
           }
 
           case "setserver": {
