@@ -5,10 +5,12 @@
 //   ADMIN_PASSWORD             required. You type it in the script's popup / WHITELIST tab.
 //   UPSTASH_REDIS_REST_URL     recommended. Keeps everything forever (free at upstash.com).
 //   UPSTASH_REDIS_REST_TOKEN   recommended. Without them data lives in a local file that Render's free plan wipes on restart.
-//   ANTHROPIC_API_KEY          for the AI riddle: the model that answers riddles / trivia (costs a little per NEW question).
-//   AI_MODEL                   optional, default "claude-haiku-5-5" (fast + cheap).
-//   GOOGLE_API_KEY + GOOGLE_CX optional: Google Programmable Search. If set, the AI reads Google results before answering.
-//                              Without them the AI uses the model's own web search tool for fact questions.
+//   GEMINI_API_KEY             FREE AI for the riddle (get one at aistudio.google.com, no card needed, rate limited).
+//                              For fact questions it uses Google Search grounding, so it really googles the answer.
+//   GEMINI_MODEL               optional, default "gemini-2.5-flash".
+//   ANTHROPIC_API_KEY          optional paid alternative (or backup if Gemini fails). AI_MODEL = its model, default "claude-haiku-5-5".
+//   GOOGLE_API_KEY + GOOGLE_CX optional: Google Programmable Search; the AI reads those results before answering.
+//   (set any one of the keys - the riddle also works with none: maths, riddle book and answers other players solved)
 //   DISCORD_WEBHOOK            optional: a Discord message when a key is used for the first time / on a new device.
 //
 // KEYS are bound to a DEVICE (not to a Roblox account): any account on the same device can use the key, another device
@@ -24,6 +26,9 @@ const REDIS_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
 const USE_REDIS = !!(REDIS_URL && REDIS_TOKEN);
 const HOOK = process.env.DISCORD_WEBHOOK || "";
 const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || "";
+const GEMINI_KEY = process.env.GEMINI_API_KEY || "";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+const GEMINI_URL = process.env.GEMINI_URL || "https://generativelanguage.googleapis.com/v1beta/models";
 const ANTHROPIC_URL = process.env.ANTHROPIC_URL || "https://api.anthropic.com/v1/messages";
 const AI_MODEL = process.env.AI_MODEL || "claude-haiku-5-5";
 const GOOGLE_KEY = process.env.GOOGLE_API_KEY || "";
@@ -260,16 +265,50 @@ async function googleSnippets(q) {
 const looksFactual = (q) => /\b(who|when|where|which|capital|year|born|invented|largest|smallest|tallest|highest|president|population|how many|how much|how long|how far|how old|first|last)\b/i.test(q)
   && !/\b(what am i|who am i|i have|i am|i can|i speak)\b/i.test(q);
 
-async function callModel(body, ms) {
+async function callClaude(system, userText, useSearch, ms) {
+  const body = { model: AI_MODEL, max_tokens: useSearch ? 500 : 150, system, messages: [{ role: "user", content: userText }] };
+  if (useSearch) body.tools = [{ type: "web_search_20250305", name: "web_search", max_uses: 2 }];
   const r = await timedFetch(ANTHROPIC_URL, {
     method: "POST",
     headers: { "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
     body: JSON.stringify(body),
   }, ms);
   const txt = await r.text();
-  if (!r.ok) throw new Error(`model HTTP ${r.status}: ${txt.slice(0, 160)}`);
+  if (!r.ok) throw new Error(`claude HTTP ${r.status}: ${txt.slice(0, 140)}`);
   const j = JSON.parse(txt);
-  return (j.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n");
+  return (j.content || []).filter((x) => x.type === "text").map((x) => x.text).join("\n");
+}
+async function callGemini(system, userText, useSearch, ms) {
+  const body = {
+    systemInstruction: { parts: [{ text: system }] },
+    contents: [{ role: "user", parts: [{ text: userText }] }],
+    generationConfig: { maxOutputTokens: 800, temperature: 0.2 },
+  };
+  if (useSearch) body.tools = [{ google_search: {} }];   // Google Search grounding
+  const r = await timedFetch(`${GEMINI_URL}/${GEMINI_MODEL}:generateContent`, {
+    method: "POST",
+    headers: { "x-goog-api-key": GEMINI_KEY, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  }, ms);
+  const txt = await r.text();
+  if (!r.ok) throw new Error(`gemini HTTP ${r.status}: ${txt.slice(0, 140)}`);
+  const j = JSON.parse(txt);
+  const parts = (((j.candidates || [])[0] || {}).content || {}).parts || [];
+  return parts.map((x) => x.text || "").join("\n");
+}
+// free Gemini first (if set), the paid model as the backup; a failing search tool is retried without it
+async function askProviders(system, userText, useSearch) {
+  const errors = [];
+  const attempts = [];
+  if (GEMINI_KEY) attempts.push((tool) => callGemini(system, userText, tool, tool ? 16000 : 9000));
+  if (ANTHROPIC_KEY) attempts.push((tool) => callClaude(system, userText, tool, tool ? 16000 : 8000));
+  for (const run of attempts) {
+    for (const tool of useSearch ? [true, false] : [false]) {
+      try { return { text: await run(tool), searched: tool }; }
+      catch (e) { errors.push(e.message.slice(0, 120)); }
+    }
+  }
+  throw new Error(errors.join(" | ") || "no AI key");
 }
 function parseAnswer(text) {
   const m = String(text).match(/\{[\s\S]*\}/);
@@ -280,7 +319,7 @@ function parseAnswer(text) {
   } catch { return null; }
 }
 async function aiAnswer(q, ctx, wrong, web) {
-  if (!ANTHROPIC_KEY) return { a: null, error: "the AI is not set up on the server (add ANTHROPIC_API_KEY in Render)" };
+  if (!GEMINI_KEY && !ANTHROPIC_KEY) return { a: null, error: "the AI is not set up on the server (add GEMINI_API_KEY in Render - it is free)" };
   let snippets = "";
   if (web && GOOGLE_KEY && GOOGLE_CX) { try { snippets = await googleSnippets(q); } catch {} }
   const system = "You answer riddles, trivia and maths questions that a game announcer posts in a Roblox game. Your answer is typed into a code box, so " +
@@ -291,23 +330,16 @@ async function aiAnswer(q, ctx, wrong, web) {
   if (ctx.length) lines.push("Recent announcements (oldest first):\n" + ctx.join("\n"));
   if (wrong.length) lines.push("Wrong answers already tried: " + wrong.join(", "));
   if (snippets) lines.push("Google results:\n" + snippets);
-  const useTool = web && !snippets && looksFactual(q);
-  const body = { model: AI_MODEL, max_tokens: useTool ? 500 : 150, system, messages: [{ role: "user", content: lines.join("\n\n") }] };
-  if (useTool) body.tools = [{ type: "web_search_20250305", name: "web_search", max_uses: 2 }];
-  let text;
-  try { text = await callModel(body, useTool ? 16000 : 8000); }
-  catch (e) {
-    if (!useTool) return { a: null, error: "AI error: " + e.message.slice(0, 100) };
-    delete body.tools; body.max_tokens = 150;   // the model may not support the search tool: answer without it
-    try { text = await callModel(body, 8000); } catch (e2) { return { a: null, error: "AI error: " + e2.message.slice(0, 100) }; }
-  }
-  const p = parseAnswer(text);
+  const useSearch = web && !snippets && looksFactual(q);
+  let got;
+  try { got = await askProviders(system, lines.join("\n\n"), useSearch); }
+  catch (e) { return { a: null, error: "AI error: " + e.message.slice(0, 120) }; }
+  const p = parseAnswer(got.text);
   if (!p) return { a: null, error: "the AI gave no usable answer" };
   const ok = (x) => { const c = cleanAnswer(x); return c && !wrong.includes(c) ? c : null; };
-  const all = [p.a, ...p.alts].map(ok).filter(Boolean);
-  const uniq = [...new Set(all)];
+  const uniq = [...new Set([p.a, ...p.alts].map(ok).filter(Boolean))];
   if (!uniq.length) return { a: null, error: "the AI only had wrong answers" };
-  return { a: uniq[0], alts: uniq.slice(1, 3), src: useTool || snippets ? "web" : "ai" };
+  return { a: uniq[0], alts: uniq.slice(1, 3), src: got.searched || snippets ? "web" : "ai" };
 }
 // many players ask the same riddle at the same moment: one model call answers all of them (and is cached 5 minutes)
 const inflight = new Map();
@@ -527,7 +559,7 @@ if (require.main === module) {
     .then(() => {
       if (!USE_REDIS) console.warn("WARNING: no Upstash Redis set - data is kept in a local file and can be lost on restart.");
       if (!ADMIN) console.warn("WARNING: ADMIN_PASSWORD is not set - the WHITELIST tab will not work.");
-      if (!ANTHROPIC_KEY) console.warn("NOTE: no ANTHROPIC_API_KEY - the AI riddle can only use the riddle book, maths and what players already solved.");
+      if (!GEMINI_KEY && !ANTHROPIC_KEY) console.warn("NOTE: no GEMINI_API_KEY / ANTHROPIC_API_KEY - the AI riddle can only use maths, the riddle book and what players already solved.");
       server.listen(PORT, () => console.log("zeeks key server v3 listening on port " + PORT));
     })
     .catch((e) => { console.error("could not load data, refusing to start (so nothing gets overwritten):", e.message); process.exit(1); });
