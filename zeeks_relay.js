@@ -7,7 +7,8 @@
 //   UPSTASH_REDIS_REST_TOKEN   recommended. Without them data lives in a local file that Render's free plan wipes on restart.
 //   GEMINI_API_KEY             FREE AI for the riddle (get one at aistudio.google.com, no card needed, rate limited).
 //                              For fact questions it uses Google Search grounding, so it really googles the answer.
-//   GEMINI_MODEL               optional, default "gemini-2.5-flash".
+//   GEMINI_MODEL               optional: force one model. Normally leave it empty - the server tries the current Gemini models in order
+//                              (3.8 flash, 3.5 flash-lite, 3.1 flash-lite) and remembers the first one that works.
 //   ANTHROPIC_API_KEY          optional paid alternative (or backup if Gemini fails). AI_MODEL = its model, default "claude-haiku-5-5".
 //   GOOGLE_API_KEY + GOOGLE_CX optional: Google Programmable Search; the AI reads those results before answering.
 //   (set any one of the keys - the riddle also works with none: maths, riddle book and answers other players solved)
@@ -27,7 +28,9 @@ const USE_REDIS = !!(REDIS_URL && REDIS_TOKEN);
 const HOOK = process.env.DISCORD_WEBHOOK || "";
 const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || "";
 const GEMINI_KEY = process.env.GEMINI_API_KEY || "";
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+// Google retires models now and then, so a list is tried: the first one that answers is remembered
+const GEMINI_MODELS = [...(process.env.GEMINI_MODEL ? [process.env.GEMINI_MODEL] : []), "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"];
+let geminiGood = null;
 const GEMINI_URL = process.env.GEMINI_URL || "https://generativelanguage.googleapis.com/v1beta/models";
 const ANTHROPIC_URL = process.env.ANTHROPIC_URL || "https://api.anthropic.com/v1/messages";
 const AI_MODEL = process.env.AI_MODEL || "claude-haiku-5-5";
@@ -285,16 +288,27 @@ async function callGemini(system, userText, useSearch, ms) {
     generationConfig: { maxOutputTokens: 800, temperature: 0.2 },
   };
   if (useSearch) body.tools = [{ google_search: {} }];   // Google Search grounding
-  const r = await timedFetch(`${GEMINI_URL}/${GEMINI_MODEL}:generateContent`, {
-    method: "POST",
-    headers: { "x-goog-api-key": GEMINI_KEY, "content-type": "application/json" },
-    body: JSON.stringify(body),
-  }, ms);
-  const txt = await r.text();
-  if (!r.ok) throw new Error(`gemini HTTP ${r.status}: ${txt.slice(0, 140)}`);
-  const j = JSON.parse(txt);
-  const parts = (((j.candidates || [])[0] || {}).content || {}).parts || [];
-  return parts.map((x) => x.text || "").join("\n");
+  const order = geminiGood ? [geminiGood, ...GEMINI_MODELS.filter((m) => m !== geminiGood)] : GEMINI_MODELS;
+  const problems = [];
+  for (const model of order) {
+    const r = await timedFetch(`${GEMINI_URL}/${model}:generateContent`, {
+      method: "POST",
+      headers: { "x-goog-api-key": GEMINI_KEY, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }, ms);
+    const txt = await r.text();
+    if (r.status === 404 || r.status === 429 || (r.status === 400 && /no longer available|not found|not supported/i.test(txt))) {
+      problems.push(`${model} HTTP ${r.status}`);   // retired / over its free limit: the next model may work
+      if (geminiGood === model) geminiGood = null;
+      continue;
+    }
+    if (!r.ok) throw new Error(`gemini ${model} HTTP ${r.status}: ${txt.slice(0, 140)}`);
+    const j = JSON.parse(txt);
+    const parts = (((j.candidates || [])[0] || {}).content || {}).parts || [];
+    geminiGood = model;
+    return parts.map((x) => x.text || "").join("\n");
+  }
+  throw new Error("no Gemini model worked (" + problems.join(", ") + ")");
 }
 // free Gemini first (if set), the paid model as the backup; a failing search tool is retried without it
 async function askProviders(system, userText, useSearch) {
