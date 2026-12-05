@@ -290,6 +290,7 @@ async function callGemini(system, userText, useSearch, ms) {
   if (useSearch) body.tools = [{ google_search: {} }];   // Google Search grounding
   const order = geminiGood ? [geminiGood, ...GEMINI_MODELS.filter((m) => m !== geminiGood)] : GEMINI_MODELS;
   const problems = [];
+  let why = "";
   for (const model of order) {
     const r = await timedFetch(`${GEMINI_URL}/${model}:generateContent`, {
       method: "POST",
@@ -298,7 +299,8 @@ async function callGemini(system, userText, useSearch, ms) {
     }, ms);
     const txt = await r.text();
     if (r.status === 404 || r.status === 429 || (r.status === 400 && /no longer available|not found|not supported/i.test(txt))) {
-      problems.push(`${model} HTTP ${r.status}`);   // retired / over its free limit: the next model may work
+      problems.push(`${r.status}`);   // retired / over its free limit: the next model may work
+      if (!why) { try { why = String((JSON.parse(txt).error || {}).message || "").replace(/\s+/g, " ").slice(0, 110); } catch {} }
       if (geminiGood === model) geminiGood = null;
       continue;
     }
@@ -308,7 +310,9 @@ async function callGemini(system, userText, useSearch, ms) {
     geminiGood = model;
     return parts.map((x) => x.text || "").join("\n");
   }
-  throw new Error("no Gemini model worked (" + problems.join(", ") + ")");
+  const limited = problems.length && problems.every((x) => x === "429");
+  throw new Error(limited ? "Gemini free limit reached - wait a minute and try again. Google says: " + why
+    : "no Gemini model worked (" + problems.join(",") + ") " + why);
 }
 // free Gemini first (if set), the paid model as the backup; a failing search tool is retried without it
 async function askProviders(system, userText, useSearch) {
@@ -319,10 +323,10 @@ async function askProviders(system, userText, useSearch) {
   for (const run of attempts) {
     for (const tool of useSearch ? [true, false] : [false]) {
       try { return { text: await run(tool), searched: tool }; }
-      catch (e) { errors.push(e.message.slice(0, 120)); }
+      catch (e) { errors.push(e.message.slice(0, 220)); }
     }
   }
-  throw new Error(errors.join(" | ") || "no AI key");
+  throw new Error(errors[errors.length - 1] || "no AI key");   // the last try (no search) tells the most
 }
 function parseAnswer(text) {
   const m = String(text).match(/\{[\s\S]*\}/);
@@ -347,7 +351,7 @@ async function aiAnswer(q, ctx, wrong, web) {
   const useSearch = web && !snippets && looksFactual(q);
   let got;
   try { got = await askProviders(system, lines.join("\n\n"), useSearch); }
-  catch (e) { return { a: null, error: "AI error: " + e.message.slice(0, 120) }; }
+  catch (e) { return { a: null, error: "AI: " + e.message.slice(0, 200) }; }
   const p = parseAnswer(got.text);
   if (!p) return { a: null, error: "the AI gave no usable answer" };
   const ok = (x) => { const c = cleanAnswer(x); return c && !wrong.includes(c) ? c : null; };
